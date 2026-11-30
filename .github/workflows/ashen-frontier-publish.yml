@@ -1,0 +1,41 @@
+name: Publish Ashen Frontier Android release
+on:
+  workflow_run:
+    workflows:
+      - 'Ashen Frontier - Android APK'
+    types:
+      - completed
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    # Never publish a failed build or an artifact from an untrusted branch.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retrieve APK from successful Android build
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: Ashen-Frontier-Android-arm64
+          path: dist
+
+      - name: Verify APK exists
+        run: test -s dist/Ashen-Frontier-Android-arm64.apk
+
+      - name: Publish APK on GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="ashen-frontier-android-preview-${{ github.event.workflow_run.run_number }}"
+          gh release create "$tag" \
+            "dist/Ashen-Frontier-Android-arm64.apk#Ashen Frontier Android arm64 APK" \
+            --repo "${{ github.repository }}" \
+            --title "Ashen Frontier — Android preview ${{ github.event.workflow_run.run_number }}" \
+            --notes "Native Android build of Luanti with the full Minetest Game and Ashen Frontier expansion bundled. The package ID is distinct from official Luanti and the multiplayer menu is hidden. **Testing:** the APK is signed and asset-verified in CI, but gameplay on a physical Android device has not been verified. **Signing:** the preview uses a temporary build key. Future preview APKs may need a fresh install; back up your worlds before replacing this preview. Source: ${{ github.event.workflow_run.head_sha }}."
