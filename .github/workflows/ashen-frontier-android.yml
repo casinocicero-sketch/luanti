@@ -1,0 +1,147 @@
+name: Ashen Frontier - Android APK
+# Build the actual native Luanti engine, bundling the complete expanded Minetest Game.
+# The package has a separate application ID to avoid overwriting an existing Luanti installation.
+on:
+  push:
+    paths:
+      - '.github/workflows/ashen-frontier-android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out native Luanti source
+        uses: actions/checkout@v4
+
+      - name: Check out expanded game
+        uses: actions/checkout@v4
+        with:
+          repository: casinocicero-sketch/minetest_game
+          ref: master
+          path: bundled/minetest_game
+
+      - name: Java toolchain
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Embed full expanded game and configure offline edition
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          gradle = Path("android/app/build.gradle")
+          source = gradle.read_text()
+          source_id = "applicationId 'net.minetest.minetest'"
+          assert source_id in source, "Upstream app ID declaration changed"
+          source = source.replace(source_id, "applicationId 'net.casinocicero.ashenfrontier'", 1)
+          anchor = '\t\tfile("${assetsFolder}/.nomedia").text = ""'
+          assert anchor in source, "Upstream prepareAssets task changed"
+          bundle = '''
+                  // Bundle the original Minetest Game and Ashen Frontier into the APK.
+                  copy {
+                      from "${projRoot}/bundled/minetest_game"
+                      into "${assetsFolder}/games/minetest_game"
+                      exclude "**/.git/**", ".git/**", ".github/**", "mods/ashen_frontier/tests/**"
+                  }
+          '''
+          source = source.replace(anchor, bundle + "\n" + anchor, 1)
+          gradle.write_text(source)
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          m = manifest.read_text()
+          assert 'net.minetest.minetest.fileprovider' in m and 'net.minetest.minetest.documents' in m
+          manifest.write_text(m.replace('net.minetest.minetest.fileprovider','net.casinocicero.ashenfrontier.fileprovider').replace(
+            'net.minetest.minetest.documents','net.casinocicero.ashenfrontier.documents'))
+
+          gameactivity = Path("android/app/src/main/java/net/minetest/minetest/GameActivity.java")
+          code = gameactivity.read_text()
+          assert 'net.minetest.minetest.fileprovider' in code
+          gameactivity.write_text(code.replace('net.minetest.minetest.fileprovider','net.casinocicero.ashenfrontier.fileprovider'))
+
+          strings = Path("android/app/src/main/res/values/strings.xml")
+          contents = strings.read_text()
+          assert '<string name="label">Luanti</string>' in contents
+          strings.write_text(contents.replace('<string name="label">Luanti</string>', '<string name="label">Ashen Frontier</string>'))
+
+          # Keep the single-player launcher; remove menu entry points for multiplayer.
+          mainmenu = Path("builtin/mainmenu/init.lua")
+          c = mainmenu.read_text()
+          line = '\ttv_main:add(tabs.play_online)'
+          assert line in c
+          c = c.replace(line, '\t-- Ashen Frontier offline edition: no Play Online tab', 1)
+          marker = 'local function init_globals()'
+          assert marker in c
+          c = c.replace(marker, marker + '\n\tcore.settings:set("enable_server", false)', 1)
+          mainmenu.write_text(c)
+
+          gameconf = Path('bundled/minetest_game/game.conf')
+          assert gameconf.is_file(), "Minetest Game is missing"
+          gameconf.write_text(gameconf.read_text() + '\ndisabled_settings = enable_server\n')
+          assert Path('bundled/minetest_game/mods/ashen_frontier/init.lua').is_file(), "Expansion is missing"
+          print("Build preparation successful: native engine + expanded game + offline menu")
+          PY
+
+      - name: Install native Android build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gettext
+
+      - name: Compile native arm64 APK
+        shell: bash
+        run: |
+          cd android
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign APK and verify bundled game
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          apk="$(find android/app/build/outputs/apk/release -name '*arm64-v8a*unsigned.apk' -print -quit)"
+          if [ -z "$apk" ]; then
+            echo "No arm64 Android APK built" >&2
+            exit 1
+          fi
+          buildtools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          keytool -genkeypair -v -storetype PKCS12 -keystore /tmp/ashen-frontier-ci.p12 \
+            -storepass android -keypass android -alias ashenfrontier \
+            -keyalg RSA -keysize 3072 -validity 3650 \
+            -dname "CN=Ashen Frontier Community Build"
+          "$buildtools/zipalign" -f -p 4 "$apk" dist/aligned.apk
+          "$buildtools/apksigner" sign --ks /tmp/ashen-frontier-ci.p12 \
+            --ks-key-alias ashenfrontier --ks-pass pass:android --key-pass pass:android \
+            --out dist/Ashen-Frontier-Android-arm64.apk dist/aligned.apk
+          "$buildtools/apksigner" verify --verbose dist/Ashen-Frontier-Android-arm64.apk
+          python3 - <<'PY'
+          import io, zipfile
+          with zipfile.ZipFile('dist/Ashen-Frontier-Android-arm64.apk') as apk:
+              assert 'assets/assets.zip' in apk.namelist(), 'APK does not contain Luanti assets'
+              with zipfile.ZipFile(io.BytesIO(apk.read('assets/assets.zip'))) as assets:
+                  expected = [
+                      'games/minetest_game/game.conf',
+                      'games/minetest_game/mods/ashen_frontier/init.lua',
+                      'games/minetest_game/mods/default/init.lua',
+                      'builtin/mainmenu/init.lua',
+                  ]
+                  for path in expected:
+                      assert path in assets.namelist(), 'Missing bundled file: ' + path
+                  print('PASS: native APK includes original game and expansion')
+          PY
+          rm dist/aligned.apk
+
+      - name: Upload playable Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ashen-Frontier-Android-arm64
+          path: dist/Ashen-Frontier-Android-arm64.apk
+          retention-days: 90
+          if-no-files-found: error
